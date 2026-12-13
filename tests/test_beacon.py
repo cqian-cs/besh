@@ -417,3 +417,162 @@ def test_panes_accepts_compressed_payload(bound):
 
     # 纯 JSON 仍然兼容（老工人）
     assert B.panes("w1", json.dumps({"main": "$ old"}))["suc"] is True
+
+
+class ErrorRemote:
+    """假工人：每条命令都回 ``status="error"``（模拟 tmux 失败）。"""
+
+    def __init__(self, worker: str = "w1"):
+        self.worker = worker
+        self.shell = FakeShell()
+
+    async def loop(self):
+        while True:
+            ret = await B.poll(self.worker, json.dumps(self.shell.meta()), 2)
+            for cmd in ret.get("data") or []:
+                B.report(cmd["id"], "tmux failure", 1, "error")
+
+
+@pytest.mark.asyncio
+async def test_send_keys_error_status_is_not_success(bound):
+    """工人回执是 error 时，接口必须报失败并带回退出码。"""
+    task = asyncio.create_task(ErrorRemote().loop())
+    try:
+        ret = await B.send_keys("w1", json.dumps(["ls"]), window="main", wait=5)
+        assert ret["suc"] is False
+        assert ret["exit_code"] == 1
+        assert "tmux failure" in ret["msg"]
+
+        typed = await B.type_text("w1", "hi", window="main", wait=5)
+        assert typed["suc"] is False
+        assert typed["exit_code"] == 1
+    finally:
+        task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_send_keys_done_status_is_success(bound):
+    """回执是 done 时仍然报成功，且 msg 为空。"""
+    remote = FakeRemote()
+    task = asyncio.create_task(remote.loop())
+    try:
+        ret = await B.send_keys("w1", json.dumps(["ls"]), window="main", wait=5)
+        assert ret["suc"] is True
+        assert ret["exit_code"] == 0
+        assert ret["msg"] == ""
+    finally:
+        task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_capacity_rejection_returns_error(bound):
+    """队列满时返回 suc=false，不抛异常（抛异常会让 sqless 写异常日志到磁盘）。"""
+    from besh.store import Limits
+
+    B.store().lims = Limits(max_pending_per_worker=1)
+    first = await B.send_keys("w1", json.dumps(["a"]), window="main")
+    assert first["suc"] is True
+
+    second = await B.send_keys("w1", json.dumps(["b"]), window="main")
+    assert second["suc"] is False
+    assert "容量" in second["msg"]
+
+    # 同步接口走的是另一条路径，也要返回错误而不是抛异常
+    ret = await B.run("w1", "ls", window="main", timeout=1)
+    assert ret["suc"] is False
+    assert "容量" in ret["msg"]
+
+
+def test_command_history_has_target_and_trimmed_output(bound):
+    """命令面板要显示目标窗口，默认不把整段输出搬给浏览器。"""
+    st = B.store()
+    cmd = st.add("w1", "capture", {"window": "main"})
+    st.finish(cmd["id"], "x" * 5000)
+
+    brief = B.command_history(limit=5)["data"][0]
+    assert brief["args"]["window"] == "main"
+    assert brief["status"] == "done"
+    assert len(brief["output"]) <= 200
+
+    full = B.command_history(limit=5, full=True)["data"][0]
+    assert len(full["output"]) == 5000
+
+
+# ---------------- 清空在途命令 ----------------
+
+def test_clear_pending_api_cancels_and_keeps_history(bound):
+    """清空在途：队列与未回执的都标 cancel，历史不动，迟到回执不改状态。"""
+    st = B.store()
+    queued = st.add("w1", "keys", {"window": "main"})
+    sent = st.add("w1", "run", {"command": "sleep 99"})
+    st.claim("w1")
+    done = st.add("w1", "run", {"command": "echo hi"})
+    st.claim("w1")
+    st.finish(done["id"], "hi", 0)
+
+    ret = B.clear_pending("w1")
+    assert ret["suc"] is True
+    assert ret["worker"] == "w1"
+    assert ret["cleared"] == 2
+    assert ret["pending"] == 0
+    assert ret["sent"] == 2
+    assert st.get_cmd(queued["id"])["status"] == "cancel"
+    assert st.get_cmd(sent["id"])["status"] == "cancel"
+    assert st.get_cmd(done["id"])["status"] == "done"
+
+    late = B.report(sent["id"], "woke up", 0)
+    assert late["suc"] is True
+    assert st.get_cmd(sent["id"])["status"] == "cancel"
+
+
+def test_clear_pending_api_all_workers(bound):
+    """不给 worker 就清空所有工人的在途命令。"""
+    st = B.store()
+    st.add("w1", "keys", {})
+    st.add("w2", "keys", {})
+    ret = B.clear_pending("")
+    assert ret["cleared"] == 2
+    assert ret["worker"] == "*"
+    assert st.pending_count("w1") == 0
+    assert st.pending_count("w2") == 0
+
+
+def test_clear_pending_api_counts_zero_when_nothing(bound):
+    ret = B.clear_pending("w1")
+    assert ret["suc"] is True
+    assert ret["cleared"] == 0
+
+
+@pytest.mark.asyncio
+async def test_clear_pending_releases_waiter(bound):
+    """正在等回执的 run() 会被立刻叫醒，而不是等满超时。"""
+    task = asyncio.create_task(B.run("nobody", "sleep 99", window="main", timeout=60))
+    await asyncio.sleep(0.3)
+    B.clear_pending("nobody")
+    ret = await asyncio.wait_for(task, timeout=5)
+    assert ret["suc"] is False
+    assert "已被清空" in ret["msg"]
+
+
+def test_cli_has_clear_pending():
+    from besh.cli import build_parser
+
+    args = build_parser().parse_args(["clear-pending", "-t", "w1"])
+    assert args.target == "w1"
+    assert args.func.__name__ == "cmd_clear_pending"
+    assert build_parser().parse_args(["clear-pending"]).target == ""
+    # 别名
+    assert build_parser().parse_args(["cancel", "-t", "w1"]).func.__name__ == "cmd_clear_pending"
+
+
+def test_beacon_is_the_start_command(capsys):
+    """启动命令叫 beacon；旧名字 serve 会被拦下并提示改名。"""
+    from besh import cli
+
+    args = cli.build_parser().parse_args(["beacon", "--no-run", "--port", "8080"])
+    assert args.command == "beacon"
+    assert args.no_run is True
+    assert args.port == 8080
+
+    assert cli.main(["serve"]) == 2
+    assert "besh beacon" in capsys.readouterr().err

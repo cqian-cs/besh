@@ -24,7 +24,8 @@ import sys
 import threading
 import time
 import zlib
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 from .client import Beacon
@@ -41,9 +42,23 @@ from .util import (
 )
 
 SESSION_WORKER = "besh_worker"
-# 推送给信标的屏幕快照行数（WebShell 够看，live capture 仍可要更多）
-PANE_LINES = 120
 SESSION_SYNC = "besh_sync"
+
+
+def _env_limit(name: str, default: int) -> int:
+    """读 ``besh_*`` 覆盖值；非法值和非正数退回默认。"""
+    value = getenv_int(name, default=default)
+    return value if value > 0 else default
+
+
+# 推送给信标的屏幕快照行数（WebShell 够看，live capture 仍可要更多）
+PANE_LINES = _env_limit("besh_pane_lines", 120)
+# 每隔多久无视摘要全量推一次屏幕（信标丢弃缓存或重启后靠它自愈）
+FULL_PUSH_SECONDS = _env_limit("besh_full_push_seconds", 30)
+# 本机保留多少条已执行结果（用于补发回执）
+RESULT_CACHE_LIMIT = _env_limit("besh_result_cache", 512)
+# 单条结果回报给信标的输出上限
+RESULT_OUTPUT_LIMIT = _env_limit("besh_result_output_limit", 64 * 1024)
 
 # 空闲时若长轮询“秒回空”（小于该秒数），说明没起到阻塞作用，需要退避防空转
 IDLE_FAST_RETURN = 1.0
@@ -366,7 +381,16 @@ class Worker:
         self.poll_wait = max(0, min(int(poll_wait), 55))
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         self.stop = False
-        self._done: "OrderedDict[str, float]" = OrderedDict()
+        self._done: "OrderedDict[str, dict]" = OrderedDict()
+        self.instance = os.urandom(16).hex()
+        self._state_lock = threading.RLock()
+        self._active: Dict[str, str] = {}  # 命令ID -> 窗口名（空表示不占窗口）
+        self._unreported: set[str] = set()
+        self._lanes: Dict[str, deque] = {}
+        self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="besh-exec")
+        self._control_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="besh-control")
+        self._last_full_push = 0.0
+        self._control_tail = None
         self._sync_note = "off"
         self._threads: List[threading.Thread] = []
 
@@ -391,6 +415,8 @@ class Worker:
             print("\n收到 Ctrl-C，工人退出（tmux 窗口保留）")
         finally:
             self.stop = True
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._control_executor.shutdown(wait=False, cancel_futures=True)
             try:
                 self.beacon.call("offline", worker=self.id, note="worker stopped", _timeout=10)
             except Exception:
@@ -424,17 +450,104 @@ class Worker:
             self._sync_note = f"error: {shorten(out, 80)}"
             print(f"! 启动 {SESSION_SYNC} 失败：{out}")
 
-    def _mark_done(self, cmd_id: str) -> None:
-        self._done[cmd_id] = time.time()
-        while len(self._done) > 512:
-            self._done.popitem(last=False)
+    def _mark_done(self, cmd_id: str, result: dict) -> None:
+        with self._state_lock:
+            self._done[cmd_id] = result
+            self._unreported.add(cmd_id)
+            while len(self._done) > RESULT_CACHE_LIMIT:
+                removable = next((cid for cid in self._done if cid not in self._unreported), None)
+                if removable is None:
+                    break
+                self._done.pop(removable)
+
+    def _report_result(self, cmd_id: str) -> None:
+        with self._state_lock:
+            result = self._done.get(cmd_id)
+        if result is None:
+            return
+        try:
+            ret = self.beacon.call("report", cmd_id=cmd_id, **result, _timeout=10)
+            if not isinstance(ret, dict) or not ret.get("suc"):
+                raise BeshError("信标未确认回执")
+        except Exception as exc:
+            print(f"! 上报结果失败：{shorten(str(exc), 160)}")
+        else:
+            with self._state_lock:
+                self._unreported.discard(cmd_id)
+
+    def _retry_reports(self) -> None:
+        with self._state_lock:
+            pending = list(self._unreported)
+        for cid in pending:
+            self._report_result(cid)
+
+    def _dispatch(self, cmd: dict) -> None:
+        cid = str(cmd.get("id") or "")
+        with self._state_lock:
+            if not cid or cid in self._active:
+                return
+            self._active[cid] = ""
+            duplicate = cid in self._done
+        args = dict(cmd.get("args") or {})
+        cmd = dict(cmd, args=args)
+        kind = cmd.get("kind")
+        # 控制按键不排在长 run 后面，保证 Ctrl-C 可达。
+        if duplicate or kind in ("keys", "capture", "windows", "newwin", "killwin", "exit"):
+            self._control_tail = self._control_executor.submit(self._execute_active, cmd)
+            return
+        window = resolve_window(str(args.get("window") or ""))
+        args["window"] = window
+        cmd["_control_before"] = self._control_tail
+        with self._state_lock:
+            self._active[cid] = window
+        lane = window if kind in ("run", "newwin") else "__storage__"
+        with self._state_lock:
+            queue = self._lanes.setdefault(lane, deque())
+            queue.append(cmd)
+            if len(queue) == 1:
+                self._executor.submit(self._drain_lane, lane)
+
+    def _execute_active(self, cmd: dict) -> None:
+        try:
+            before = cmd.get("_control_before")
+            if before is not None:
+                try:
+                    before.result()
+                except Exception:  # 前一条控制命令失败不影响本条
+                    pass
+            if not self.stop:
+                self._exec(cmd)
+        finally:
+            with self._state_lock:
+                self._active.pop(cmd["id"], None)
+
+    def _drain_lane(self, lane: str) -> None:
+        while True:
+            with self._state_lock:
+                queue = self._lanes.get(lane)
+                if not queue:
+                    self._lanes.pop(lane, None)
+                    return
+                cmd = queue[0]
+            self._execute_active(cmd)
+            with self._state_lock:
+                self._lanes[lane].popleft()
+                if not self._lanes[lane]:
+                    self._lanes.pop(lane)
+                    return
 
     # ---------------------------------------------------------------- 状态采集
 
     def _meta(self) -> dict:
         windows = list_windows()
         active = next((w["name"] for w in windows if w.get("active")), "")
+        with self._state_lock:
+            running = list(self._active)
+            busy = sorted({name for name in self._active.values() if name})
         return {
+            "instance": self.instance,
+            "running": running,
+            "busy": busy,
             "host": socket.gethostname(),
             "cwd": self.workdir,
             "pid": os.getpid(),
@@ -450,6 +563,7 @@ class Worker:
         last: Dict[str, str] = {}
         while not self.stop:
             try:
+                self._retry_reports()
                 self._push_panes(last)
             except Exception:
                 pass
@@ -472,18 +586,25 @@ class Worker:
         for gone in [k for k in last if k not in names]:
             last.pop(gone, None)
         changed: Dict[str, str] = {}
+        digests: Dict[str, str] = {}
+        full = time.monotonic() - self._last_full_push >= FULL_PUSH_SECONDS
         for win in windows[:12]:
             name = str(win.get("name") or "")
             content = capture(name, lines=PANE_LINES, escapes=True)
             digest = hashlib.md5(content.encode("utf-8", "replace")).hexdigest()
-            if last.get(name) != digest:
+            if full or last.get(name) != digest:
                 changed[name] = content
-                last[name] = digest
+                digests[name] = digest
         if not changed:
             return False
         blob = zlib.compress(json.dumps(changed, ensure_ascii=False).encode("utf-8"), 6)
         payload = "z:" + base64.b64encode(blob).decode("ascii")
-        self.beacon.call("panes", worker=self.id, panes_json=payload, _timeout=15)
+        ret = self.beacon.call("panes", worker=self.id, panes_json=payload, _timeout=15)
+        if not isinstance(ret, dict) or not ret.get("suc"):
+            raise BeshError("信标未确认屏幕快照")
+        last.update(digests)
+        if full:
+            self._last_full_push = time.monotonic()
         return True
 
     # ---------------------------------------------------------------- 命令执行
@@ -493,7 +614,9 @@ class Worker:
         while not self.stop:
             started = time.monotonic()
             try:
-                ret = self.beacon.poll(self.id, self._meta(), wait=self.poll_wait)
+                with self._state_lock:
+                    capacity = min(16, max(0, 64 - len(self._active) - len(self._unreported)))
+                ret = self.beacon.poll(self.id, self._meta(), wait=self.poll_wait, capacity=capacity)
                 errors = 0
             except Exception as exc:
                 errors += 1
@@ -510,7 +633,7 @@ class Worker:
                 break
             executed = 0
             for cmd in ret.get("data") or []:
-                self._exec(cmd)
+                self._dispatch(cmd)
                 executed += 1
             self._pace(executed, time.monotonic() - started)
 
@@ -530,7 +653,12 @@ class Worker:
 
     def _exec(self, cmd: dict) -> None:
         cmd_id = str(cmd.get("id") or "")
-        if not cmd_id or cmd_id in self._done:
+        if not cmd_id:
+            return
+        with self._state_lock:
+            done = cmd_id in self._done
+        if done:
+            self._report_result(cmd_id)
             return
         kind = cmd.get("kind") or ""
         args = cmd.get("args") or {}
@@ -539,13 +667,12 @@ class Worker:
             output, code, status = self.handle(kind, args)
         except Exception as exc:  # 单条命令失败不影响工人
             output, code, status = f"{type(exc).__name__}: {exc}", 1, "error"
-        self._mark_done(cmd_id)
-        try:
-            self.beacon.call(
-                "report", cmd_id=cmd_id, output=str(output or ""), exit_code=int(code), status=status
-            )
-        except Exception as exc:
-            print(f"! 上报结果失败：{shorten(str(exc), 160)}")
+        self._mark_done(cmd_id, {
+            "output": str(output or "")[:RESULT_OUTPUT_LIMIT],
+            "exit_code": int(code),
+            "status": status,
+        })
+        self._report_result(cmd_id)
 
     def handle(self, kind: str, args: dict) -> Tuple[str, int, str]:
         if kind == "keys":
@@ -612,7 +739,7 @@ class Worker:
             return err, 1, "error"
         deadline = time.monotonic() + max(1, min(timeout, 600))
         content = ""
-        while time.monotonic() < deadline:
+        while not self.stop and time.monotonic() < deadline:
             content = capture(window, lines=400, escapes=False)
             code, body = extract_marker(content, marker)
             if code is not None:

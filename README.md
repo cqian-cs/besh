@@ -44,23 +44,22 @@ flowchart TB
 | 遥控器 | 本地电脑 | 类似 tmux 的命令行，把 session 换成工人 ID，可同时操作多台 |
 | 对象存储 | Cloudflare R2 | 备份工人工作目录（工人是临时的，随时会释放） |
 
-## 安装
+## 第一步：云服务器
 
 ```bash
-pip install besh
+# 安装rclone
+sudo -v ; curl https://rclone.org/install.sh | sudo bash
+export RCLONE_CONFIG_CF_TYPE=s3
+export RCLONE_CONFIG_CF_PROVIDER=Cloudflare
+export RCLONE_CONFIG_CF_ACCESS_KEY_ID=替换成你的ACCESS_KEY
+export RCLONE_CONFIG_CF_SECRET_ACCESS_KEY=替换成你的SECRET
+export RCLONE_CONFIG_CF_ENDPOINT=https://替换成你的AccountID.r2.cloudflarestorage.com
+export RCLONE_CONFIG_CF_REGION=auto
+# 启动besh beacon
+besh beacon --host 0.0.0.0 --port 12242
 ```
 
-要求 Python ≥ 3.10。工人机器上还需要安装 [tmux](https://github.com/tmux/tmux)。
-
-## 快速开始
-
-### 1. 启动信标（云服务器）
-
-```bash
-besh serve   # 首次运行会生成 .env（含自动生成的 besh_secret），也可自己先 export
-```
-
-启动时会生成自包含的 `besh_beacon.py`（主程序）和 `www/index.html`（Web 界面）；**运行时状态全在内存，不写任何数据文件**。默认监听 `12242` 端口，输出类似：
+启动后会打印连接信息，长这样：
 
 ```
   工人连接 : export besh_url=http://<HOST>:12242?secret=xxx
@@ -68,72 +67,142 @@ besh serve   # 首次运行会生成 .env（含自动生成的 besh_secret），
   MCP      : http://<HOST>:12242/mcp  (Authorization: Bearer xxx)
 ```
 
-**入口程序就是配置文件**：`besh_beacon.py` 顶部写着监听地址和端口，直接改、重启即生效：
-
-```python
-# ============ 配置（直接改这里，改完重启生效） ============
-CFG_HOST = "0.0.0.0"   # 监听地址；"0.0.0.0" 表示所有网卡
-CFG_PORT = 8080        # 监听端口
-# =========================================================
-```
-
-也可以用 `besh serve --host --port` 修改，它们会**写进**入口程序（首次生成时烘焙，已存在则原地更新），不用环境变量。改完端口后，工人和遥控器的 `besh_url` 需同步更新。
-
-### 2. 接入工人（闲置终端）
-
-地址直接写在命令行上，不需要环境变量：
+## 第二步：闲置算力
 
 ```bash
-besh worker WORKER_ID http://BEACON-HOST:12242?secret=CHANGE_TO_YOUR_PASSWORD
+# 安装rclone
+sudo -v ; curl https://rclone.org/install.sh | sudo bash
+export RCLONE_CONFIG_CF_TYPE=s3
+export RCLONE_CONFIG_CF_PROVIDER=Cloudflare
+export RCLONE_CONFIG_CF_ACCESS_KEY_ID=替换成你的ACCESS_KEY
+export RCLONE_CONFIG_CF_SECRET_ACCESS_KEY=替换成你的SECRET
+export RCLONE_CONFIG_CF_ENDPOINT=https://替换成你的AccountID.r2.cloudflarestorage.com
+export RCLONE_CONFIG_CF_REGION=auto
+# 安装tmux
+apt install tmux
+# 启动besh worker <工人名称> <信标URL>
+besh worker phone-1 http://<HOST>:12242?secret=xxx
 ```
 
-- 会创建 `./WORKER_ID` 作为工作目录，后续所有命令都在这个目录里执行
-- 通过 tmux 启动 `besh_worker` 会话（创建窗口、执行命令）和 `besh_sync` 会话（定时把工作目录同步到对象存储）
-
-### 3. 远程操作（本地电脑）
-
-遥控器用全局 `-u` 参数指定信标，或设置 `besh_url` 环境变量（也可写在当前目录 `.env` 里）：
+### 第三步：本地电脑
 
 ```bash
 besh -u http://BEACON-HOST:12242?secret=CHANGE_TO_YOUR_PASSWORD ls
-# 或
-export besh_url=http://BEACON-HOST:12242?secret=CHANGE_TO_YOUR_PASSWORD
+```
 
-# 列出所有工人（ls / list-sessions / list-workers 等价）
+`-u` 是一次性的。常用的话设成环境变量，或者写进当前目录的 `.env`：
+
+```bash
+export besh_url=http://BEACON-HOST:12242?secret=CHANGE_TO_YOUR_PASSWORD
+```
+
+## 日常操作
+
+```bash
+# 看有哪些工人（ls / list-sessions / list-workers 三个名字等价）
 besh ls
 
-# 列出某工人的所有窗口
-besh list-windows -t WORKER_ID
+# 看某个工人身上有哪些窗口
+besh list-windows -t phone-1
 
-# 查看窗口内容（同 tmux capture-pane）
-besh capture-pane -t WORKER_ID:WINDOW_NAME -p -S -50
+# 看窗口现在的屏幕（同 tmux capture-pane，-S 往回抓多少行）
+besh capture-pane -t phone-1:main -p -S 50
 
-# 发送按键（窗口不存在会自动创建）
-besh send-keys -t WORKER_ID:WINDOW_NAME "ls -l" Enter
+# 跑一条命令，拿输出和退出码（最常用）
+besh run -t phone-1 "uname -a"
 
-# 发送按键，-l 按字面处理（不展开变量）
-besh send-keys -t WORKER_ID:WINDOW_NAME -l 'echo "Hello $USER"'
+# 往窗口里打字（窗口不存在会自动创建）
+besh type -t phone-1:main "python train.py"
 
-# 执行一条命令并打印输出（体验类似 ssh host cmd）
-besh run -t WORKER_ID "uname -a"
+# 发按键：-l 表示当字面文本发，不发 Enter 就是只打字
+besh send-keys -t phone-1:main "ls -l" Enter
+besh send-keys -t phone-1:main -l 'echo "Hello $USER"'
+besh send-keys -t phone-1:main C-c
 
-# 跑长任务：先输入不等待，稍后等它执行完（窗口回到提示符）
-besh type -t WORKER_ID:WINDOW_NAME "python train.py"
-besh wait -t WORKER_ID:WINDOW_NAME
+# 窗口管理
+besh new-window -t phone-1:gpu
+besh kill-window -t phone-1:gpu
+besh kill-worker -t phone-1        # 让工人退出，工作目录保留
+
+# 状态与审计
+besh info -t phone-1
+besh history -t phone-1 -n 20
 ```
+
+### 跑长任务
+
+`besh run` 会一直等到命令结束，几分钟的活还行，几小时的活不合适。长任务走"先发射、后查询"：
+
+```bash
+# 先把它扔进窗口，不等
+besh type -t phone-1:main "nohup python train.py > train.log 2>&1 &"
+
+# 过一会儿看进度
+besh run -t phone-1 "tail -n 20 train.log"
+
+# 或者让命令自己跑完，再等窗口回到提示符（打印最终屏幕）
+besh type -t phone-1:main "make -j4"
+besh wait -t phone-1:main --timeout 1800
+```
+
+`besh wait` 还有另一种用法：`besh type` / `besh send-keys` 是异步的，它们返回的命令 ID（`--json` 里能拿到，或 `besh history` 查到）可以稍后用 `besh wait CMD_ID` 去等回执。
+
+### 交互式程序
+
+vim、less、top、REPL 这类会占住屏幕的程序，不要用 `besh run`（它会一直等不到哨兵）。用 `send-keys` 输入、用 `capture-pane` 看：
+
+```bash
+besh send-keys -t phone-1:main "vim notes.md" Enter
+besh capture-pane -t phone-1:main -S 30
+besh send-keys -t phone-1:main Escape ":q!" Enter
+```
+
+同一个窗口的命令自动排队串行；不同窗口互不影响，某个窗口在跑长任务的时候，别的窗口照样能收按键。
+
+### 清空在途命令
+
+工人掉线一会儿，命令就堆了几十条；或者某条命令卡在交互式程序里，后面的全堵着。这时不用逐条等它过期（默认 24 小时才标 `expired`），直接清空：
+
+```bash
+besh clear-pending -t phone-1     # 只清这个工人
+besh clear-pending                # 清所有工人
+besh cancel -t phone-1            # 同一个命令，短名字
+```
+
+"在途"指两种：还在排队的（`pending`），和已经投递到工人但没回执的（`sent`）。
+
+- 已经执行完的历史**不受影响**
+- 已经在工人上跑起来的命令**不会被杀**（tmux 里已经起来了），只是不再等它的回执，状态记为 `cancel`
+- 工人迟到的回执只补输出，不改状态，所以清掉就是清掉了，不会过一会儿又变成 `done`
+
+同一个能力有三个入口，按场合挑：
+
+```bash
+# 1. 命令行
+besh clear-pending -t phone-1
+
+# 2. HTTP / MCP 函数（worker 留空表示所有工人）
+curl -X POST http://BEACON-HOST:12242/api \
+  -H "Authorization: Bearer $besh_secret" -H "Content-Type: application/json" \
+  -d '{"f":"clear_pending","worker":"phone-1"}'
+
+# 3. 网页：右上角「清空在途」按钮，作用于当前选中的工人
+```
+
+返回 `cleared`（总条数）、`pending`（排队中）、`sent`（未回执）、`ids`（被清掉的命令 ID）。正在等结果的调用会被立刻叫醒，不会干等到超时：`besh run` 直接报"命令已被清空"，`besh wait CMD_ID` 立刻返回那条命令的状态 `cancel`。
 
 ## 对象存储（Cloudflare R2）
 
-信标带宽贵、网速慢，不适合备份工作目录；[Cloudflare R2](https://developers.cloudflare.com/r2/) 免费 10GB 且网速快，所以用它。工人工作目录备份在 `cf:besh/YYYY-MM-DD/WORKER_ID/*`。
+工人是临时的，随时可能被释放，所以工作目录要备份。信标带宽贵、网速慢，不适合干这个；[Cloudflare R2](https://developers.cloudflare.com/r2/) 免费 10GB、网速快，适合。
 
-1. 开通 Cloudflare R2，创建存储桶 `besh`
-2. 在信标与工人机器上安装 [rclone](https://rclone.org/install/)：
+1. 开通 Cloudflare R2，建一个叫 `besh` 的存储桶
+2. 在信标和工人机器上都装 rclone：
 
    ```bash
    sudo -v ; curl https://rclone.org/install.sh | sudo bash
    ```
 
-3. 配置 rclone 环境变量访问 R2：
+3. 用环境变量配好访问 R2（rclone 会读这些）：
 
    ```bash
    export RCLONE_CONFIG_CF_TYPE=s3
@@ -144,123 +213,116 @@ besh wait -t WORKER_ID:WINDOW_NAME
    export RCLONE_CONFIG_CF_REGION=auto
    ```
 
-配置好后，遥控器即可管理备份：
+工作目录备份到 `cf:besh/YYYY-MM-DD/WORKER_ID/*`（日期按天分目录，历史版本自然保留）。配好之后：
 
 ```bash
-besh backup  -t WORKER_ID              # 立刻备份（不等定时任务）
-besh restore -t WORKER_ID              # 从最新备份恢复工作目录
-besh files  -t WORKER_ID               # 列出对象存储里的备份文件
-besh download / besh upload / besh rm  # 下载 / 上传 / 删除文件
+besh backup  -t phone-1                      # 现在就备份，不等定时任务
+besh files   -t phone-1 --date 2026-12-13    # 列出某天的备份文件
+besh restore -t phone-1 --date 2026-12-13    # 把某天的备份恢复回工作目录
+besh download -t phone-1 train.log -o ./train.log
+besh upload  -t phone-1 ./data.csv data.csv
+besh rm      -t phone-1 data.csv
 ```
 
-## Web 操作界面
+下载优先走 R2 的预签名直链（浏览器直接连存储，不吃信标的带宽）。上传走 base64 通道，单个文件上限 16MB；再大就在工人上直接用 rclone。
 
-浏览器打开 `http://BEACON-HOST:12242?secret=xxx`：
+## Web 界面
 
-- 每个工人的实时状态（主机名、工作目录、窗口列表、在线状态）
-- 完善的 WebShell：实时屏幕、输入框、`^C` / `^D` / `Tab` / `↑` / `↓` / `Esc` 按键助手
-- 基于对象存储的文件上传 / 下载 / 直链分享
+浏览器打开 `http://BEACON-HOST:12242?secret=xxx`，第一次要输一次密钥（存在 localStorage，之后不用再输）。左侧选工人，右侧是：
 
-## AI Agent 接入
+- 每个工人的实时状态：主机名、工作目录、窗口列表、在线/离线、排队条数
+- WebShell：实时屏幕（带 ANSI 颜色）、输入框，加 `^C` / `^D` / `Tab` / `↑` / `↓` / `Esc` 按键助手
+- 对象存储：按日期列文件、上传、下载、删除
+- 右侧命令面板：最近 30 条命令与状态，正在跑的窗口在标签上带小黄点
+- 顶部「备份」立刻备份当前工人，「清空在途」丢掉当前工人的在途命令（没选工人就清全部）
 
-besh 为 AI Agent 提供两条通道，任选其一：
+页面是启动时写进 `www/index.html` 的：升级 besh 之后，老部署要跑一次 `besh beacon --force-web` 才会换成新页面（不带参数时，它不会覆盖你已经改过的文件）。
 
-**MCP**（信标内置）：
+## 接 AI Agent
+
+两条路，任选：
+
+**MCP**（信标内置，每个 `@sqless.api` 函数就是一个工具）：
 
 ```bash
-besh mcp          # 打印 MCP 客户端配置
-besh mcp --write ~/.workbuddy/mcp.json   # 直接写入客户端配置
+besh mcp                                  # 打印 MCP 客户端配置
+besh mcp --write ~/.workbuddy/mcp.json    # 直接写进客户端配置（会合并，不覆盖别的服务）
 ```
 
-**CLI 技能**（把 besh 命令教给 Agent）：
+**CLI 技能**（把 besh 的用法教给 Agent）：
 
 ```bash
-besh skill        # 打印 SKILL.md
-besh skill --install ~/.workbuddy/skills/   # 安装为 Agent 技能
+besh skill                                # 打印 SKILL.md
+besh skill --install ~/.workbuddy/skills/  # 装成技能
 ```
+
+Agent 常用的 MCP 工具名：`list_workers`、`list_windows`、`capture_pane`、`run`、`type_text`、`send_keys`、`new_window`、`kill_window`、`clear_pending`、`backup`、`storage_files`、`storage_link`。
 
 ## 命令一览
 
 | 命令 | 说明 |
 |------|------|
-| `besh serve` | 在当前目录启动信标 |
-| `besh worker ID` | 以工人身份接入信标 |
-| `besh ls` | 列出所有工人 |
+| `besh beacon` | 在当前目录启动信标（生成入口程序 + 网页 + .env） |
+| `besh worker ID [URL]` | 以工人身份接入信标 |
+| `besh ls` | 列出所有工人（= list-sessions = list-workers） |
 | `besh list-windows -t ID` | 列出工人的窗口 |
-| `besh capture-pane -t ID:WIN` | 查看窗口内容 |
-| `besh send-keys -t ID:WIN …` | 向窗口发送按键 |
-| `besh type -t ID:WIN TEXT` | 输入文本（可选回车），Agent 友好 |
-| `besh run -t ID:WIN CMD` | 执行命令并打印输出 |
+| `besh capture-pane -t ID:WIN` | 看窗口内容（`-S N` 抓 N 行，`--cached` 只读缓存） |
+| `besh send-keys -t ID:WIN …` | 发按键（`-l` 当字面文本） |
+| `besh type -t ID:WIN TEXT` | 输入文本并回车（`-n` 不发回车） |
+| `besh run -t ID:WIN CMD` | 执行命令并打印输出与退出码 |
 | `besh new-window` / `kill-window` | 新建 / 关闭窗口 |
 | `besh kill-worker -t ID` | 让工人退出（tmux 会话一并关闭） |
-| `besh wait -t ID:WIN` | 等待窗口回到提示符（命令执行完毕） |
-| `besh wait CMD_ID` | 等待某条异步命令的回执 |
-| `besh history` / `besh info` | 命令历史 / 工人详情 |
+| `besh clear-pending [-t ID]` | 清空在途命令（别名 `cancel`） |
+| `besh wait -t ID:WIN` | 等窗口回到提示符 |
+| `besh wait CMD_ID` | 等某条异步命令的回执 |
+| `besh history` / `info` | 命令历史 / 工人详情 |
 | `besh files` / `download` / `upload` / `rm` | 管理对象存储里的文件 |
 | `besh backup` / `restore` | 备份 / 恢复工作目录 |
-| `besh mcp` / `besh skill` | 生成 MCP / Agent 技能配置 |
+| `besh mcp` / `besh skill` | 生成 MCP / 技能配置 |
+| `besh version` | 版本 |
 
-环境变量：`besh_url`（信标地址）、`besh_secret`（密钥）。也可以用 `-u` / `--secret` 参数临时指定，或 `--json` 输出 JSON。
+所有命令都支持全局 `-u URL`、`--secret`、`--json`。地址和密钥的优先级：命令行参数 > 环境变量 > 当前目录 `.env`。
 
-`besh serve` 会在信标目录生成 `.env`（只含 `besh_secret`——监听地址/端口属于 `besh_beacon.py`，不放在这里）。信标启动和 CLI 命令都会自动加载当前目录的 `.env`。该文件含密钥，请勿提交到 git。
+## 信标的内存上限
 
-## 可靠性设计
+信标的全部状态都在内存里，**运行时不写任何数据文件**：没有数据库，没有 WAL，不落盘。工人重连会自动重新注册，命令重发即可，所以没有需要持久化的东西。
 
-- **运行时零磁盘写入**：信标的全部状态（工人表、命令队列、屏幕缓存）都在内存里，不建数据库、不写 WAL、不落任何文件。机器人式的刷屏、心跳和历史不会再把服务器磁盘写满；信标进程重启后状态自然清空，工人会自动重连并重新注册。
-- **内存有硬上限**：命令记录最多 1000 条（单条输出 ≤64KB，10 分钟后老输出裁到 2KB），屏幕缓存每窗口只留末尾 60 行，工人表最多 200 个，超出即淘汰最旧项。典型 10 个工人总占用只有几 MB，不随运行时间增长。
-- **命令不丢（进程内）**：命令在内存队列里排队；投递后 120 秒无回执自动重排（工人可能已重启）。工人侧按命令 ID 去重，最坏情况重复执行一次（at-least-once）。信标进程重启会清空队列，未完成的命令需要客户端重发。
-- **屏幕秒回**：工人只把内容变化的窗口推给信标缓存（压缩传输），`capture-pane` 无需等待；空闲时完全不推送，也就没有任何写盘和网络流量。
-- **安全模型**：单一密钥认证（信标侧）；工人本身处在容器 / 虚拟机内，不提供额外的安全隔离。
+这也意味着内存必须设上限，否则跑久了会被刷屏和心跳撑爆。默认值按**机器可用内存**推导（容器里认 cgroup 限额）：机器大就多存，机器小就少存。探测不到时退回保守值。启动时会打印实际用的值：
 
-## 开机自启（systemd）
-
-信标不落盘，可以放心交给 systemd 托管，崩溃或重启后自动拉起（工人会自己重连）：
-
-```ini
-# /etc/systemd/system/besh-beacon.service
-[Unit]
-Description=besh beacon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/besh-beacon
-EnvironmentFile=/opt/besh-beacon/.env
-ExecStart=/usr/bin/python3 /opt/besh-beacon/besh_beacon.py
-Restart=always
-RestartSec=3
-# 日志只进 journald，避免写满磁盘
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
 ```
+  内存上限 : 可用 4.0GB → 命令 10814 条 / 屏幕 307.2MB
+```
+
+主要上限：
+
+| 项 | 默认 | 说明 |
+|----|------|------|
+| 命令记录 | 按内存推导（探测失败时 1000 条） | 超出淘汰最老的已完成项 |
+| 单条输出 | 64KB | 超过截断；10 分钟后的历史再裁到 2KB |
+| 单工人在途命令 | 128 条 | 超过就拒绝新命令（返回"容量已满"，可以 `clear-pending`）|
+| 投递租约 | 120 秒 | 投递后没回执就重排队（工人可能已重启）|
+| 排队过期 | 24 小时 | 超时标 `expired` |
+| 命令历史保留 | 24 小时 | |
+| 工人表 | 200 个 | 超时下线的先淘汰 |
+| 屏幕缓存 | 每窗口 60 行；全部工人合计按内存推导（探测失败时 8MB）| 工人下线即释放 |
+
+单个上限可以用环境变量覆盖，写在 `.env` 里也行，键名是 `besh_<字段名>`：
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now besh-beacon
-journalctl -u besh-beacon -f      # 看日志，用 --vacuum-size=64M 限制体积
+besh_max_cmds=2000
+besh_max_pending_per_worker=64
+besh_total_pane_bytes=16777216
 ```
 
-## 实现细节
+整机预算用 `besh_memory_bytes` 指定。字段全名见 `src/besh/store.py` 的 `Limits`。
 
-1. 信标基于 [sqless](https://github.com/cqian-cs/sqless) 框架（单用户认证 + 函数转 API + 函数转 MCP）。状态存储换成了纯内存实现（`besh/store.py`），sqless 的 sqlite 表与本项目无关，`/db`、`/fs` 接口不启用。`besh serve` 会在当前路径通过 `sqless --app besh_beacon.py` 生成服务端代码。
-2. 工人内部跑两个 tmux 会话：`besh_worker`（窗口与命令执行）和 `besh_sync`（定时 rclone 备份）。
-3. 遥控器客户端只依赖 Python 标准库。
+可靠性上的取舍：
 
-## 开发
+- **命令不丢（进程内）**：命令在内存队列里排队，投递后 120 秒没回执自动重排。工人按命令 ID 去重，最坏情况重复执行一次（at-least-once）。
+- **信标重启会清空队列**：重启前没执行完的命令需要客户端重发。信标不落盘，换来的是磁盘永远不会被写满。
+- **屏幕秒回**：工人只把内容变化的窗口推给信标缓存（压缩传输），`capture-pane` 不用等。空闲时不推，也就没有流量。
+- **安全模型**：信标侧单一密钥认证。工人本身跑在容器 / 虚拟机里，besh 不再额外做隔离。
 
-```bash
-git clone https://github.com/cqian-cs/besh
-cd besh
-pip install -e . --no-build-isolation
-pip install -e ".[test]"
-pytest
-```
-
-测试包含 55 个单元/集成测试；`tests/fake_worker.py` 提供不依赖 tmux 的假工人，可用于本地联调。
 
 ## License
 

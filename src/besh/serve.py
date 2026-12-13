@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026-present cqian-cs <cqian.cs@qq.com>
 #
 # SPDX-License-Identifier: MIT
-"""``besh serve``：在当前目录生成并运行信标。
+"""``besh beacon``：在当前目录生成并运行信标。
 
 生成的文件与 README 的约定一致：
 
@@ -36,7 +36,7 @@ CFG_HOST_LINE = 'CFG_HOST = "{host}"'
 CFG_PORT_LINE = "CFG_PORT = {port}"
 
 TEMPLATE = '''# -*- coding: utf-8 -*-
-"""besh beacon —— 信标服务端（由 `besh serve` 生成）。
+"""besh beacon —— 信标服务端（由 `besh beacon` 生成）。
 
 入口程序就是配置文件：直接修改下面的 CFG_HOST / CFG_PORT，
 改完重启本文件即可生效。你也可以在本文件里追加自己的
@@ -111,10 +111,13 @@ def ensure_secret(path_this: str, secret: Optional[str] = None) -> str:
         return value
     value = secrets.token_urlsafe(12)
     content = (
-        "# besh 信标环境变量（besh serve / python besh_beacon.py 会自动加载，改完重启生效）\n"
+        "# besh 信标环境变量（besh beacon / python besh_beacon.py 会自动加载，改完重启生效）\n"
         "# 注意：本文件含密钥，不要提交到 git\n"
         "# 监听地址/端口不在这里——它们写在 besh_beacon.py 顶部（CFG_HOST / CFG_PORT）\n"
         "besh_secret=" + value + "\n"
+        "# 内存上限可按需覆盖（不写就用默认值），全部键名见 README「内存上限」一节，例：\n"
+        "# besh_max_cmds=2000\n"
+        "# besh_total_pane_bytes=16777216\n"
     )
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -245,7 +248,10 @@ def serve(
     print(f"besh beacon v{__version__}")
     print(f"  工作目录 : {path_this}")
     print(f"  主程序   : {os.path.basename(app_path)}（CFG_HOST={host} CFG_PORT={port}）")
-    print(f"  环境变量 : {ENV_FILE}（含 besh_secret，自动加载，可直接编辑）")
+    if os.path.isfile(os.path.join(path_this, ENV_FILE)):
+        print(f"  环境变量 : {ENV_FILE}（含 besh_secret，自动加载，可直接编辑）")
+    else:
+        print(f"  环境变量 : besh_secret 来自当前 shell（要留档就自己建 {ENV_FILE}）")
     print(f"  Web 界面 : {os.path.relpath(web_path, path_this)}")
     print(f"  工人连接 : export besh_url=http://<HOST>:{port}?secret={secret}")
     print(f"  浏览器   : {url}")

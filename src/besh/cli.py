@@ -85,7 +85,7 @@ def _unwrap(ret: Any, out: Out) -> Any:
 # --------------------------------------------------------------------- 子命令
 
 
-def cmd_serve(args: argparse.Namespace) -> int:
+def cmd_beacon(args: argparse.Namespace) -> int:
     from .serve import serve
 
     return serve(
@@ -298,6 +298,25 @@ def cmd_kill_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_clear_pending(args: argparse.Namespace) -> int:
+    out = Out(args.json)
+    worker = parse_target(args.target).worker if args.target else ""
+    ret = _unwrap(beacon(args).call("clear_pending", worker=worker or None), out)
+    if out.as_json:
+        out.raw(ret)
+        return 0
+    who = worker or "所有工人"
+    total = ret.get("cleared") or 0
+    if not total:
+        print(f"{who} 没有在途命令。")
+        return 0
+    print(
+        f"已清空 {who} 的在途命令 {total} 条"
+        f"（排队 {ret.get('pending') or 0} / 未回执 {ret.get('sent') or 0}）"
+    )
+    return 0
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     if args.target:
         target = parse_target(args.target)
@@ -498,6 +517,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"seen     : {human_time(row.get('seen_at'))}")
     print(f"sync     : {row.get('sync') or '-'}")
     print(f"pending  : {row.get('pending')}")
+    print(f"busy     : {', '.join(row.get('busy') or []) or '-'}")
     print(f"storage  : {info.get('remote')} (rclone {'ok' if info.get('rclone') else '缺失'})")
     names = [w.get("name") for w in (windows.get("data") or [])]
     print(f"windows  : {', '.join(names) if names else '-'}")
@@ -585,7 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例:\n"
-            "  export besh_secret=123456 && besh serve\n"
+            "  export besh_secret=123456 && besh beacon\n"
             "  export besh_url=http://1.2.3.4:12242?secret=123456\n"
             "  besh worker phone-1\n"
             "  besh ls\n"
@@ -600,7 +620,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--version", action="version", version=f"besh {__version__}")
     subs = parser.add_subparsers(dest="command", required=True)
 
-    p = subs.add_parser("serve", help="在当前目录启动信标（生成 besh_beacon.py + www/）")
+    p = subs.add_parser("beacon", help="在当前目录启动信标（生成 besh_beacon.py + www/）")
     p.add_argument("--dir", default=os.getcwd(), help="工作目录（默认当前目录）")
     p.add_argument("--host", default=None, help="监听地址，默认 0.0.0.0")
     p.add_argument("--port", type=int, default=None, help=f"监听端口，默认 {DEFAULT_PORT}")
@@ -608,7 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reset", action="store_true", help="重新生成 besh_beacon.py（旧文件会备份）")
     p.add_argument("--force-web", action="store_true", help="覆盖已存在的 www/index.html")
     p.add_argument("--no-run", action="store_true", help="只生成文件、不启动服务")
-    p.set_defaults(func=cmd_serve)
+    p.set_defaults(func=cmd_beacon)
 
     p = subs.add_parser("worker", help="以工人身份接入信标（在闲置算力上运行）")
     p.add_argument("worker_id", help="工人ID，如 phone-1")
@@ -684,6 +704,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-t", "--target", required=True)
     p.set_defaults(func=cmd_kill_worker)
 
+    for alias in ("clear-pending", "cancel"):
+        p = subs.add_parser(
+            alias, help="清空在途命令（排队中 + 未回执）；不给 -t 就清空所有工人"
+        )
+        p.add_argument("-t", "--target", default="", help="工人ID，留空表示所有工人")
+        p.set_defaults(func=cmd_clear_pending)
+
     p = subs.add_parser(
         "wait",
         help="等待结束：-t WORKER:WINDOW 等窗口空闲；或给命令 ID 等回执",
@@ -756,6 +783,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "serve":
+        print("besh: `besh serve` 已改名 `besh beacon`，参数不变", file=sys.stderr)
+        return 2
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

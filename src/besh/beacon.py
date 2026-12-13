@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 """信标（beacon）服务端逻辑。
 
-`besh serve` 生成的 ``besh_beacon.py`` 只做三件事：填充 ``cfg``、
+`besh beacon` 生成的 ``besh_beacon.py`` 只做三件事：填充 ``cfg``、
 把本模块的 ``@sqless.api`` 函数交给 sqless 跑起来、启动 HTTP/MCP 服务。
 
 信标的全部状态（工人、命令队列、屏幕缓存）都在内存里，运行时**不写磁盘**
@@ -37,6 +37,7 @@ from .store import Store
 from .util import (
     BeshError,
     extract_marker,
+    human_size,
     now_iso,
     safe_id,
     safe_window,
@@ -122,12 +123,22 @@ def bind(cfg: dict, dbs: Any) -> Store:
     STATE["started_at"] = now_iso()
     STATE["app"] = app
     STATE["store"].prune()
+    _announce_limits(STATE["store"])
     return STATE["store"]
+
+
+def _announce_limits(st: Store) -> None:
+    """启动时把按内存推导出的实际上限打印出来，避免"静默"按最小值跑。"""
+    lims = st.lims
+    source = human_size(lims.memory_bytes) if lims.memory_bytes else "探测失败，用默认值"
+    print(
+        f"  内存上限 : 可用 {source} → 命令 {lims.max_cmds} 条 / 屏幕 {human_size(lims.total_pane_bytes)}"
+    )
 
 
 def store() -> Store:
     if STATE.get("store") is None:
-        raise BeshError("信标尚未初始化：请通过 `besh serve` 启动")
+        raise BeshError("信标尚未初始化：请通过 `besh beacon` 启动")
     return STATE["store"]
 
 
@@ -137,7 +148,7 @@ def startup() -> None:
     if not secret:
         print("!" * 72)
         print("!! 没有设置密钥，任何人连上这个端口都能控制所有工人。")
-        print("!! 请先 `export besh_secret=你的密码` 再运行 `besh serve`。")
+        print("!! 请先 `export besh_secret=你的密码` 再运行 `besh beacon`。")
         print("!" * 72)
     print(f"besh beacon ready · worker 入口 http://<HOST>:{cfg.get('port')}/?secret=<SECRET>")
     print(f"storage remote: {storage.remote_base()} · rclone: {'ok' if storage.available() else '缺失'}")
@@ -213,14 +224,38 @@ def _json_loads(text: Any, default: Any) -> Any:
 
 
 def _submit(worker: str, kind: str, args: Optional[dict] = None) -> dict:
-    cmd = store().add(worker, kind, args or {})
+    """把命令放进队列并唤醒工人。
+
+    队列满、参数超限时返回 ``{"suc": False, "msg": ...}``，不抛异常：异常会被
+    sqless 记成 ``Tool exception`` 并追加写 ``sqless_exception.log``，违背"零落盘"。
+    """
+    try:
+        cmd = store().add(worker, kind, args or {})
+    except BeshError as exc:
+        return {"suc": False, "msg": str(exc)}
     _wake(worker)
-    return cmd
+    return {"suc": True, "cmd": cmd}
+
+
+def _rejected(row: Optional[dict]) -> bool:
+    """``_request`` 的拒绝标记行（队列满、参数超限）。"""
+    return bool(row) and row.get("status") == "rejected"
+
+
+def _reject_msg(row: dict) -> str:
+    return str(row.get("msg") or "命令被拒绝")
+
+
+# 命令被 clear_pending 丢弃后，等待方看到的说明
+CANCEL_MSG = "命令已被清空（clear_pending）"
 
 
 async def _request(worker: str, kind: str, args: Optional[dict] = None, timeout: float = 8.0) -> Optional[dict]:
-    """下发命令并等工人回执；超时返回 None。"""
-    cmd = store().add(worker, kind, args or {})
+    """下发命令并等工人回执；超时返回 None，入队被拒返回标记行。"""
+    try:
+        cmd = store().add(worker, kind, args or {})
+    except BeshError as exc:
+        return {"suc": False, "status": "rejected", "msg": str(exc)}
     ev = _RESULT.get(cmd["id"])
     if ev is None:
         ev = asyncio.Event()
@@ -237,7 +272,7 @@ async def _request(worker: str, kind: str, args: Optional[dict] = None, timeout:
 
 async def _await_result(cmd_id: str, timeout: float = 8.0) -> Optional[dict]:
     row = store().get_cmd(cmd_id)
-    if row and row.get("status") in ("done", "error"):
+    if row and row.get("status") not in ("pending", "sent"):
         return row
     ev = _RESULT.get(cmd_id)
     if ev is None:
@@ -342,6 +377,7 @@ def list_workers(online_seconds: int = 45) -> dict:
                 "sync": row.get("sync") or "",
                 "active": row.get("active") or "",
                 "windows": [w.get("name") for w in _windows_from(row.get("windows"))],
+                "busy": [str(name) for name in (row.get("busy") or []) if name],
                 "pending": store().pending_count(str(row.get("worker") or "")),
             }
         )
@@ -354,6 +390,8 @@ async def list_windows(worker: str, refresh: bool = True, timeout: int = 8) -> d
     worker = _need_worker(worker)
     if to_bool(refresh, True):
         row = await _request(worker, "windows", {}, timeout=max(1, to_int(timeout, 8)))
+        if _rejected(row):
+            return {"suc": False, "msg": _reject_msg(row)}
         if row and row.get("status") == "done":
             windows = _json_loads(row.get("output"), [])
             if isinstance(windows, list):
@@ -440,10 +478,23 @@ async def send_keys(
     args = {"window": window, "keys": keys, "literal": to_bool(literal)}
     if to_int(wait, 0) > 0:
         row = await _request(worker, "keys", args, timeout=max(1, to_int(wait, 0)))
+        if _rejected(row):
+            return {"suc": False, "msg": _reject_msg(row)}
         if not row:
             return {"suc": False, "msg": f"工人 {worker} 没有响应"}
-        return {"suc": True, "cmd_id": row.get("key"), "output": row.get("output") or ""}
-    cmd = _submit(worker, "keys", args)
+        if row.get("status") == "cancel":
+            return {"suc": False, "cmd_id": row.get("key"), "msg": CANCEL_MSG}
+        return {
+            "suc": row.get("status") == "done",
+            "cmd_id": row.get("key"),
+            "output": row.get("output") or "",
+            "exit_code": row.get("exit_code"),
+            "msg": row.get("output") if row.get("status") != "done" else "",
+        }
+    ret = _submit(worker, "keys", args)
+    if not ret.get("suc"):
+        return ret
+    cmd = ret["cmd"]
     return {"suc": True, "cmd_id": cmd["id"], "keys": keys, "window": window}
 
 
@@ -468,11 +519,23 @@ async def type_text(
     args = {"window": window, "keys": keys, "literal": False, "text_literal_first": True}
     if to_int(wait, 0) > 0:
         row = await _request(worker, "keys", args, timeout=max(1, to_int(wait, 0)))
+        if _rejected(row):
+            return {"suc": False, "msg": _reject_msg(row)}
         if not row:
             return {"suc": False, "msg": f"工人 {worker} 没有响应"}
-        return {"suc": True, "cmd_id": row.get("key"), "output": row.get("output") or ""}
-    cmd = _submit(worker, "keys", args)
-    return {"suc": True, "cmd_id": cmd["id"]}
+        if row.get("status") == "cancel":
+            return {"suc": False, "cmd_id": row.get("key"), "msg": CANCEL_MSG}
+        return {
+            "suc": row.get("status") == "done",
+            "cmd_id": row.get("key"),
+            "output": row.get("output") or "",
+            "exit_code": row.get("exit_code"),
+            "msg": row.get("output") if row.get("status") != "done" else "",
+        }
+    ret = _submit(worker, "keys", args)
+    if not ret.get("suc"):
+        return ret
+    return {"suc": True, "cmd_id": ret["cmd"]["id"]}
 
 
 @sqless.api
@@ -494,6 +557,16 @@ async def run(worker: str, command: str, window: str = "", timeout: int = 30) ->
         {"window": window, "command": command, "timeout": timeout},
         timeout=timeout + 8,
     )
+    if _rejected(row):
+        return {"suc": False, "worker": worker, "window": window, "msg": _reject_msg(row)}
+    if row and row.get("status") == "cancel":
+        return {
+            "suc": False,
+            "worker": worker,
+            "window": window,
+            "cmd_id": row.get("key"),
+            "msg": CANCEL_MSG,
+        }
     if not row or row.get("status") not in ("done", "error"):
         return {
             "suc": False,
@@ -521,6 +594,8 @@ async def new_window(worker: str, window: str, command: str = "") -> dict:
     row = await _request(
         worker, "newwin", {"window": window, "command": str(command or "")}, timeout=8
     )
+    if _rejected(row):
+        return {"suc": False, "msg": _reject_msg(row)}
     if not row or row.get("status") != "done":
         return {"suc": False, "msg": f"工人 {worker} 没有响应"}
     return await list_windows(worker, refresh=True, timeout=6)
@@ -534,6 +609,8 @@ async def kill_window(worker: str, window: str) -> dict:
     if not window:
         return {"suc": False, "msg": "需要窗口名"}
     row = await _request(worker, "killwin", {"window": window}, timeout=8)
+    if _rejected(row):
+        return {"suc": False, "msg": _reject_msg(row)}
     if not row or row.get("status") != "done":
         return {"suc": False, "msg": f"工人 {worker} 没有响应"}
     await list_windows(worker, refresh=True, timeout=5)
@@ -547,6 +624,27 @@ def kill_worker(worker: str) -> dict:
     store().set_flag(worker, kill=True)
     _wake(worker)
     return {"suc": True, "worker": worker, "msg": "已通知工人退出"}
+
+
+@sqless.api
+def clear_pending(worker: str = "") -> dict:
+    """清空在途命令（排队中的 + 已投递未回执的）。worker 留空表示所有工人。
+
+    用于工人掉线、命令堆了几十条、或某条命令卡在交互式程序里时一键丢弃，
+    不必逐条等它过期（默认 24 小时）。已执行完的历史不受影响；已经在工人上
+    跑起来的命令不会被杀，只是不再等它的回执（状态记为 cancel）。
+    """
+    worker = str(worker or "").strip()
+    if worker:
+        worker = _need_worker(worker)
+    ret = store().clear_pending(worker)
+    # 正在等回执的接口（run / wait / send-keys -w）立即返回，不必等超时
+    for cmd_id in ret.get("ids") or []:
+        ev = _RESULT.get(cmd_id)
+        if ev is not None:
+            ev.set()
+    ret.update({"suc": True, "worker": worker or "*"})
+    return ret
 
 
 @sqless.api
@@ -591,6 +689,8 @@ async def wait_idle(worker: str, window: str = "", timeout: int = 60) -> dict:
         row = await _request(
             worker, "capture", {"window": window, "lines": 200, "escapes": False}, timeout=6
         )
+        if _rejected(row):
+            return {"suc": False, "msg": _reject_msg(row)}
         if row and row.get("status") == "done":
             new = row.get("output") or ""
             if new == content and new:
@@ -615,20 +715,22 @@ async def wait_idle(worker: str, window: str = "", timeout: int = 60) -> dict:
 
 
 @sqless.api
-def command_history(worker: str = "", limit: int = 20) -> dict:
-    """查看最近的命令历史（审计用）。"""
+def command_history(worker: str = "", limit: int = 20, full: bool = False) -> dict:
+    """查看最近的命令历史（审计用）。``full=1`` 时带回完整输出。"""
     rows = store().history(str(worker or ""), limit=max(1, min(to_int(limit, 20), 200)))
     out = []
     for row in rows:
+        text = str(row.get("output") or "")
         out.append(
             {
                 "id": row.get("key"),
                 "worker": row.get("worker"),
                 "kind": row.get("kind"),
                 "status": row.get("status"),
+                "args": row.get("args") or {},
                 "created_at": row.get("created_at"),
                 "exit_code": row.get("exit_code"),
-                "output": str(row.get("output") or "")[:2000],
+                "output": text if to_bool(full, False) else text[:200],
             }
         )
     return {"suc": True, "data": out}
@@ -713,6 +815,8 @@ async def backup(worker: str, wait: int = 30) -> dict:
     """立刻让工人把工作目录同步到对象存储（不等 tmux 里的定时任务）。"""
     worker = _need_worker(worker)
     row = await _request(worker, "sync", {}, timeout=max(5, to_int(wait, 30)))
+    if _rejected(row):
+        return {"suc": False, "msg": _reject_msg(row)}
     if not row or row.get("status") != "done":
         return {"suc": False, "msg": f"工人 {worker} 没有响应"}
     return {"suc": True, "worker": worker, "output": row.get("output") or ""}
@@ -725,6 +829,8 @@ async def restore(worker: str, date: str = "", path: str = "", wait: int = 60) -
     row = await _request(
         worker, "restore", {"date": date, "path": path}, timeout=max(5, to_int(wait, 60))
     )
+    if _rejected(row):
+        return {"suc": False, "msg": _reject_msg(row)}
     if not row or row.get("status") != "done":
         return {"suc": False, "msg": f"工人 {worker} 没有响应"}
     return {"suc": True, "worker": worker, "output": row.get("output") or ""}
@@ -734,13 +840,17 @@ async def restore(worker: str, date: str = "", path: str = "", wait: int = 60) -
 
 
 @sqless.api
-async def poll(worker: str, meta: str = "", wait: int = 20) -> dict:
+async def poll(worker: str, meta: str = "", wait: int = 20, capacity: int = 16) -> dict:
     """[工人专用] 长轮询取命令。请求体里的 meta 会更新工人的状态记录。"""
     worker = _need_worker(worker)
     info = _json_loads(meta, {})
     if not isinstance(info, dict):
         info = {}
     _touch(worker, info)
+    running = info.get("running")
+    if isinstance(running, list):
+        store().renew(worker, [str(cid) for cid in running[:128]])
+    capacity = max(0, min(to_int(capacity, 16), 16))
     timeout = max(0, min(to_int(wait, 20), 55))
     deadline = time.monotonic() + timeout
     while True:
@@ -751,12 +861,21 @@ async def poll(worker: str, meta: str = "", wait: int = 20) -> dict:
             store().requeue_stale()
         if _prune_due():
             store().prune()
-        cmds = store().claim(worker, limit=16)
-        if cmds:
-            return {"suc": True, "data": cmds, "server": now_iso()}
+            valid = {row["worker"] for row in store().list_workers()}
+            for mapping in (_WAKE, _REQUEUE_AT, _TOUCH_AT, _TOUCH_META):
+                for key in list(mapping):
+                    if key not in valid:
+                        mapping.pop(key, None)
+            for cid, result_event in list(_RESULT.items()):
+                row = store().get_cmd(cid)
+                if row and row.get("status") not in ("pending", "sent"):
+                    result_event.set()
         kill = bool(store().get_flag(worker, "kill"))
         if kill:
             return {"suc": True, "data": [], "kill": True, "server": now_iso()}
+        cmds = store().claim(worker, limit=capacity)
+        if cmds:
+            return {"suc": True, "data": cmds, "server": now_iso()}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {"suc": True, "data": [], "server": now_iso()}

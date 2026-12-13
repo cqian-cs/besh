@@ -5,6 +5,8 @@
 
 import re
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -30,6 +32,16 @@ def recorded(monkeypatch):
 def test_target_of():
     assert worker_mod.target_of("main") == f"={SESSION_WORKER}:main"
     assert worker_mod.target_of("") == f"={SESSION_WORKER}"
+
+
+def test_worker_limits_read_env(monkeypatch):
+    """工人侧上限可覆盖；非法值和非正数退回默认。"""
+    monkeypatch.setenv("besh_pane_lines", "40")
+    assert worker_mod._env_limit("besh_pane_lines", 120) == 40
+    monkeypatch.setenv("besh_pane_lines", "0")
+    assert worker_mod._env_limit("besh_pane_lines", 120) == 120
+    monkeypatch.setenv("besh_pane_lines", "abc")
+    assert worker_mod._env_limit("besh_pane_lines", 120) == 120
 
 
 def test_send_keys_normal(recorded):
@@ -129,6 +141,18 @@ def test_meta_contains_windows(fake_worker, monkeypatch):
     meta = fake_worker._meta()
     assert meta["active"] == "main"
     assert meta["windows"]
+
+
+def test_meta_reports_busy_windows(fake_worker, monkeypatch):
+    """忙碌窗口要按窗口名上报，信标才能点亮对应标签。"""
+    monkeypatch.setattr(
+        worker_mod, "list_windows", lambda session=SESSION_WORKER: [{"name": "main", "active": True}]
+    )
+    fake_worker._active["c1"] = "main"
+    fake_worker._active["c2"] = ""  # 不占窗口的命令（按键、读屏）
+    meta = fake_worker._meta()
+    assert meta["busy"] == ["main"]
+    assert set(meta["running"]) == {"c1", "c2"}
 
 
 def test_sync_once_builds_rclone(monkeypatch, tmp_path):
@@ -325,3 +349,180 @@ def test_push_panes_drops_closed_window(fake_worker, monkeypatch):
     screens.pop("gpu")
     fake_worker._push_panes(last)
     assert set(last) == {"main"}
+
+
+# ---------------------------------------------------------------- 可靠性：回执与推送
+
+
+def _quiet_worker(fake_worker, monkeypatch):
+    """关掉周期全量推送，让测试只看到变化推送。"""
+    monkeypatch.setattr(
+        worker_mod, "list_windows", lambda session=SESSION_WORKER: [{"name": "main", "active": True}]
+    )
+    fake_worker._last_full_push = time.monotonic()
+
+
+def test_failed_report_is_resent_on_redelivery(fake_worker, monkeypatch):
+    """上报失败后，重投的命令只补发回执，不重复执行。"""
+    handled, reports, state = [], [], {"down": True}
+    monkeypatch.setattr(
+        fake_worker, "handle", lambda kind, args: (handled.append(kind) or ("out", 0, "done"))
+    )
+
+    def fake_call(func, **kwargs):
+        if func == "report":
+            reports.append(kwargs)
+            if state["down"]:
+                raise worker_mod.BeshError("连接不上信标")
+        return {"suc": True}
+
+    monkeypatch.setattr(fake_worker.beacon, "call", fake_call)
+    cmd = {"id": "c1", "kind": "capture", "args": {}}
+
+    fake_worker._exec(cmd)
+    assert handled == ["capture"]
+    assert "c1" in fake_worker._unreported
+
+    state["down"] = False
+    fake_worker._exec(cmd)  # 信标重投同一条命令
+    assert handled == ["capture"]  # 没有重复执行
+    assert len(reports) == 2  # 回执补发了
+    assert reports[-1]["output"] == "out"
+    assert "c1" not in fake_worker._unreported
+
+
+def test_retry_reports_sweeps_unreported(fake_worker, monkeypatch):
+    """信标恢复后，后台线程能把积压的回执一次补发完。"""
+    sent = []
+    monkeypatch.setattr(
+        fake_worker, "handle", lambda kind, args: ("out", 0, "done")
+    )
+    state = {"down": True}
+
+    def fake_call(func, **kwargs):
+        if func == "report":
+            if state["down"]:
+                raise worker_mod.BeshError("连接不上信标")
+            sent.append(kwargs["cmd_id"])
+        return {"suc": True}
+
+    monkeypatch.setattr(fake_worker.beacon, "call", fake_call)
+    for cid in ("c1", "c2"):
+        fake_worker._exec({"id": cid, "kind": "capture", "args": {}})
+    assert set(fake_worker._unreported) == {"c1", "c2"}
+
+    state["down"] = False
+    fake_worker._retry_reports()
+    assert sorted(sent) == ["c1", "c2"]
+    assert fake_worker._unreported == set()
+
+
+def test_push_panes_retries_after_failure(fake_worker, monkeypatch):
+    """屏幕推送失败时不能更新摘要，否则同一屏幕永远不再发送。"""
+    calls = []
+    state = {"down": True}
+    _quiet_worker(fake_worker, monkeypatch)
+    monkeypatch.setattr(worker_mod, "capture", lambda *a, **k: "$ idle")
+
+    def fake_call(func, **kwargs):
+        calls.append(func)
+        if state["down"]:
+            raise worker_mod.BeshError("连接不上信标")
+        return {"suc": True}
+
+    monkeypatch.setattr(fake_worker.beacon, "call", fake_call)
+    last = {}
+
+    with pytest.raises(worker_mod.BeshError):
+        fake_worker._push_panes(last)
+    assert last == {}
+
+    state["down"] = False
+    assert fake_worker._push_panes(last) is True  # 同一屏幕仍要重发
+    assert len(calls) == 2
+    assert set(last) == {"main"}
+
+
+def test_push_panes_resyncs_unchanged_screen(fake_worker, monkeypatch):
+    """工人重启后本地摘要为空，静止窗口也要全量补推一次。"""
+    calls = []
+    _quiet_worker(fake_worker, monkeypatch)
+    monkeypatch.setattr(worker_mod, "capture", lambda *a, **k: "$ idle")
+    monkeypatch.setattr(
+        fake_worker.beacon, "call", lambda func, **kw: calls.append(func) or {"suc": True}
+    )
+    fake_worker._last_full_push = 0.0  # 相当于刚重启，从未推送过
+
+    last = {"main": "stale-digest"}  # 摘要与当前屏幕不一致的情况也不影响全量推送
+    assert fake_worker._push_panes(last) is True
+    assert len(calls) == 1
+    assert fake_worker._last_full_push > 0
+
+
+# ---------------------------------------------------------------- 并发：长命令不阻塞控制通道
+
+
+def test_keys_not_blocked_by_long_run(fake_worker, monkeypatch):
+    """长命令执行期间，按键仍能被领取并执行（远程 C-c 可达）。"""
+    _quiet_worker(fake_worker, monkeypatch)
+    monkeypatch.setattr(fake_worker.beacon, "call", lambda *a, **k: {"suc": True})
+    started, release, order = threading.Event(), threading.Event(), []
+
+    def fake_handle(kind, args):
+        if kind == "run":
+            started.set()
+            release.wait(5)
+            order.append("run")
+            return "ok", 0, "done"
+        order.append(kind)
+        return "", 0, "done"
+
+    monkeypatch.setattr(fake_worker, "handle", fake_handle)
+    try:
+        fake_worker._dispatch(
+            {"id": "r1", "kind": "run", "args": {"window": "", "command": "sleep 60", "timeout": 60}}
+        )
+        assert started.wait(5)
+        fake_worker._dispatch({"id": "k1", "kind": "keys", "args": {"window": "", "keys": ["C-c"]}})
+        deadline = time.monotonic() + 5
+        while "keys" not in order and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert order == ["keys"]
+    finally:
+        release.set()
+        fake_worker._executor.shutdown(wait=True)
+        fake_worker._control_executor.shutdown(wait=True)
+    assert order == ["keys", "run"]
+
+
+def test_runs_on_same_window_are_serial(fake_worker, monkeypatch):
+    """同一窗口的命令串行执行，不并发。"""
+    _quiet_worker(fake_worker, monkeypatch)
+    monkeypatch.setattr(fake_worker.beacon, "call", lambda *a, **k: {"suc": True})
+    lock = threading.Lock()
+    order, active, peak = [], {"now": 0}, {"max": 0}
+
+    def fake_handle(kind, args):
+        with lock:
+            active["now"] += 1
+            peak["max"] = max(peak["max"], active["now"])
+        order.append(args.get("command"))
+        time.sleep(0.05)
+        with lock:
+            active["now"] -= 1
+        return "", 0, "done"
+
+    monkeypatch.setattr(fake_worker, "handle", fake_handle)
+    try:
+        for i in range(3):
+            fake_worker._dispatch(
+                {"id": f"r{i}", "kind": "run", "args": {"window": "main", "command": f"c{i}"}}
+            )
+        deadline = time.monotonic() + 5
+        while len(order) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        fake_worker._executor.shutdown(wait=True)
+        fake_worker._control_executor.shutdown(wait=True)
+    assert order == ["c0", "c1", "c2"]
+    assert peak["max"] == 1

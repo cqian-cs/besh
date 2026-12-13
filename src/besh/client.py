@@ -100,12 +100,13 @@ class Beacon:
             path += f"?{query}"
         return self._get(path, timeout=_timeout)
 
-    def poll(self, worker: str, meta: Optional[dict] = None, wait: int = 20) -> dict:
+    def poll(self, worker: str, meta: Optional[dict] = None, wait: int = 20, capacity: int = 16) -> dict:
         payload = {
             "f": "poll",
             "worker": worker,
             "meta": json.dumps(meta or {}, ensure_ascii=False),
             "wait": int(wait),
+            "capacity": int(capacity),
         }
         ret = self._post("/api", payload, timeout=int(wait) + 30)
         if not isinstance(ret, dict):

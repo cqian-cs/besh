@@ -214,6 +214,26 @@
   #login input { width: 100%; padding: 7px 9px; background: var(--term-bg); border: 1px solid var(--line); color: var(--fg); border-radius: 6px; margin-bottom: 10px; font-family: inherit; }
   .hint { color: var(--fg-dim2); font-size: 11px; }
   .hidden { display: none !important; }
+
+  /* 命令面板 */
+  aside.cmds { width: 288px; flex: 0 0 288px; border-right: 0; border-left: 1px solid var(--line); }
+  aside.cmds.off { display: none; }
+  .cmd-list { overflow: auto; flex: 1 1 auto; font-size: 12px; }
+  .cmd { display: flex; gap: 7px; align-items: baseline; padding: 5px 12px; border-bottom: 1px solid #21262d; }
+  .cmd:hover { background: #1b2230; }
+  .cmd .k { color: var(--fg); }
+  .cmd .w { color: var(--fg-dim2); font-size: 11px; word-break: break-all; }
+  .cmd .t { margin-left: auto; color: var(--fg-dim2); font-size: 11px; white-space: nowrap; }
+  .st { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto; background: var(--fg-dim2); }
+  .st.done { background: var(--ok); }
+  .st.error { background: var(--bad); }
+  .st.pending, .st.sent { background: var(--warn); }
+  .st.expired, .st.cancel { background: #484f58; }
+  .tab.busy::before {
+    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--warn); margin-right: 5px; vertical-align: 1px;
+  }
+  @media (max-width: 1080px) { aside.cmds { display: none; } }
 </style>
 </head>
 <body>
@@ -224,6 +244,7 @@
   <div class="spacer"></div>
   <button id="btn-refresh" title="刷新工人与窗口列表">刷新</button>
   <button id="btn-backup" class="primary" title="立刻备份工作目录到对象存储">备份</button>
+  <button id="btn-clear" title="丢弃排队中与未回执的命令（不影响已执行完的历史）">清空在途</button>
 </header>
 
 <main>
@@ -263,6 +284,14 @@
       <div class="file-list" id="files"></div>
     </div>
   </section>
+
+  <aside class="cmds" id="cmds-panel">
+    <div class="panel-title">命令 <span id="cmds-count" class="hint"></span>
+      <div class="spacer"></div>
+      <button class="tiny" id="btn-cmds" title="显示/隐藏命令面板">隐藏</button>
+    </div>
+    <div class="cmd-list" id="cmd-list"></div>
+  </aside>
 </main>
 
 <div id="toast"></div>
@@ -289,6 +318,7 @@ const S = {
   date: "",
   live: true,
   panes: {},
+  cmds: [],
   busy: false,
   lastHash: "",
 };
@@ -414,7 +444,9 @@ function renderWorkers() {
   }
   box.innerHTML = S.workers.map((w) => {
     const act = w.worker === S.worker ? " active" : "";
-    const meta = (w.online ? "在线" : "离线") + " · " + (w.host || "-");
+    const meta =
+      (w.online ? "在线" : "离线") + " · " + (w.host || "-") +
+      (w.pending ? " · " + w.pending + " 排队" : "");
     return (
       '<div class="worker' + act + '" data-worker="' + esc(w.worker) + '">' +
       '<span class="dot ' + (w.online ? "on" : "") + '"></span>' +
@@ -468,9 +500,11 @@ function renderTabs() {
     return;
   }
   const windows = w.windows || [];
+  const busy = new Set(w.busy || []);
   box.innerHTML =
     windows.map((n) =>
-      '<span class="tab' + (n === S.window ? " active" : "") + '" data-win="' + esc(n) + '">' + esc(n) + "</span>"
+      '<span class="tab' + (n === S.window ? " active" : "") + (busy.has(n) ? " busy" : "") +
+      '" data-win="' + esc(n) + '"' + (busy.has(n) ? ' title="正在执行命令"' : "") + ">" + esc(n) + "</span>"
     ).join("") +
     '<button class="tiny" id="btn-newwin" title="新建窗口">+ 窗口</button>';
   box.querySelectorAll(".tab").forEach((el) => {
@@ -506,6 +540,54 @@ async function loadWindows(refresh) {
   } catch (e) {
     toast(e.message, "bad");
   }
+}
+
+/* ---------------------------------------------------------------- 命令 */
+function relTime(iso) {
+  const t = Date.parse(String(iso || "").replace(" ", "T"));
+  if (isNaN(t)) return "";
+  const d = Math.max(0, (Date.now() - t) / 1000);
+  if (d < 60) return Math.round(d) + "s";
+  if (d < 3600) return Math.round(d / 60) + "m";
+  if (d < 86400) return Math.round(d / 3600) + "h";
+  return Math.round(d / 86400) + "d";
+}
+
+const KIND = {
+  capture: "读屏", keys: "按键", run: "执行", newwin: "新窗口", killwin: "关窗口",
+  exit: "退出", sync: "备份", restore: "恢复", windows: "窗口", shell: "shell",
+};
+
+function renderCmds() {
+  const box = $("cmd-list");
+  const rows = S.cmds || [];
+  $("cmds-count").textContent = rows.length ? String(rows.length) : "";
+  if (!rows.length) {
+    box.innerHTML = '<div class="empty">还没有命令</div>';
+    return;
+  }
+  box.innerHTML = rows.map((r) => {
+    const args = r.args || {};
+    const where = (r.worker || "") + (args.window ? ":" + args.window : "");
+    const st = String(r.status || "");
+    const tip = [where, args.command || "", st, r.exit_code != null ? "exit " + r.exit_code : ""]
+      .filter(Boolean).join("\n");
+    return (
+      '<div class="cmd" title="' + esc(tip) + '">' +
+      '<span class="st ' + esc(st) + '"></span>' +
+      '<div><div class="k">' + esc(KIND[r.kind] || r.kind || "-") + "</div>" +
+      '<div class="w">' + esc(where) + "</div></div>" +
+      '<div class="t">' + esc(relTime(r.created_at)) + "</div></div>"
+    );
+  }).join("");
+}
+
+async function loadCmds() {
+  try {
+    const ret = await api("command_history", { limit: 30 });
+    S.cmds = ret.data || [];
+    renderCmds();
+  } catch (e) { /* 面板出错不打扰操作 */ }
 }
 
 /* ---------------------------------------------------------------- 终端 */
@@ -549,6 +631,7 @@ async function sendText() {
   } finally {
     S.busy = false;
     input.focus();
+    loadCmds();
   }
 }
 
@@ -558,6 +641,7 @@ async function sendKey(key) {
     await api("send_keys", { worker: S.worker, window: S.window, keys_json: JSON.stringify([key]) });
     await new Promise((r) => setTimeout(r, 120));
     await pollPane(true);
+    loadCmds();
   } catch (e) { toast(e.message, "bad"); }
 }
 
@@ -681,7 +765,9 @@ async function bootstrap() {
   }
 
   await loadWorkers();
+  await loadCmds();
   setInterval(() => { if (!document.hidden) loadWorkers().catch(() => {}); }, 5000);
+  setInterval(() => { if (!document.hidden) loadCmds(); }, 3000);
   setInterval(() => { if (!document.hidden && S.live) pollPane(false); }, 1200);
 }
 
@@ -705,6 +791,24 @@ $("btn-backup").onclick = async () => {
   } catch (e) { toast(e.message, "bad"); }
 };
 $("btn-files").onclick = loadFiles;
+$("btn-clear").onclick = async () => {
+  const who = S.worker || "所有工人";
+  if (!confirm("清空 " + who + " 的在途命令（排队中 + 未回执）？\n已执行完的历史不受影响，正在跑的命令不会被杀。")) return;
+  try {
+    const ret = await api("clear_pending", S.worker ? { worker: S.worker } : {});
+    toast(
+      "已清空 " + (ret.cleared || 0) + " 条（排队 " + (ret.pending || 0) +
+      " / 未回执 " + (ret.sent || 0) + "）", "ok"
+    );
+    loadWorkers();
+    loadCmds();
+  } catch (e) { toast(e.message, "bad"); }
+};
+$("btn-cmds").onclick = () => {
+  const panel = $("cmds-panel");
+  panel.classList.toggle("off");
+  $("btn-cmds").textContent = panel.classList.contains("off") ? "显示" : "隐藏";
+};
 $("date").onchange = loadFiles;
 $("btn-upload").onclick = () => $("upload").click();
 $("upload").onchange = (e) => { handleUpload(Array.from(e.target.files || [])); e.target.value = ""; };
