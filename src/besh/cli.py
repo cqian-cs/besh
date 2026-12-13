@@ -615,7 +615,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("-u", "--url", default=getenv("besh_url"), help="信标地址（默认读 besh_url）")
-    parser.add_argument("--secret", default=getenv("besh_secret"), help="信标密钥（默认读 besh_secret）")
+    # 默认值故意留空：客户端自己会回落到 besh_secret，而 `besh beacon` 要把
+    # "用户没指定" 和 "环境里有旧值" 区分开，否则 .env 会被环境变量盖掉。
+    parser.add_argument("--secret", default=None, help="信标密钥（默认读 besh_secret）")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument("-v", "--version", action="version", version=f"besh {__version__}")
     subs = parser.add_subparsers(dest="command", required=True)

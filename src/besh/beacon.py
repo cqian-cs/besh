@@ -77,18 +77,19 @@ PRUNE_SECONDS = 600.0
 def make_cfg(app_file: str, host: str = "", port: int = 0) -> dict:
     """按 README 的约定生成 sqless 的 cfg（相对 besh_beacon.py 所在目录）。
 
-    入口程序即配置文件：host/port 由 besh_beacon.py 顶部的 CFG_HOST /
-    CFG_PORT 传入，用户直接改文件即可；环境变量 besh_host / besh_port
-    只在入口程序没写值时兜底。
+    配置来源是同目录的 ``.env``：``besh_host`` / ``besh_port`` 决定监听地址与
+    端口，``besh_secret`` 是密钥。文件里写了就以文件为准，其次才是进程环境
+    变量——否则 shell 里残留的旧值会悄悄盖掉刚改的配置。
+    参数 ``host`` / ``port`` 留给显式调用方（测试、旧版入口程序），传了优先。
     """
     from .util import DEFAULT_PORT, getenv, getenv_int, load_env
 
     path_this = os.path.dirname(os.path.abspath(app_file)).replace("\\", "/")
-    load_env(path_this)  # 加载信标目录下的 .env（不覆盖真实环境变量）
-    secret = getenv("besh_secret") or _read_secret(path_this) or ""
+    loaded = load_env(path_this)  # 加载 .env（不覆盖真实环境变量），并拿到文件里的值
+    secret = loaded.get("besh_secret") or getenv("besh_secret") or _read_secret(path_this) or ""
     cfg = {
-        "host": str(host or "").strip() or getenv("besh_host") or "0.0.0.0",
-        "port": int(port or getenv_int("besh_port") or DEFAULT_PORT),
+        "host": str(host or "").strip() or loaded.get("besh_host") or getenv("besh_host") or "0.0.0.0",
+        "port": int(port or to_int(loaded.get("besh_port")) or getenv_int("besh_port") or DEFAULT_PORT),
         "secret": secret,
         "app_file": os.path.abspath(app_file),
         "path_base_db": os.path.realpath(f"{path_this}/db"),

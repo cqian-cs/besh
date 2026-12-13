@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import os
 import pathlib
 
 import pytest
@@ -13,6 +14,23 @@ import sqless
 import besh.beacon as B
 from besh.util import DEFAULT_PORT
 from tests.fake_worker import FakeShell
+
+
+@pytest.fixture(autouse=True)
+def isolate_besh_env():
+    """serve() 会把 .env 载入 os.environ，测完要擦干净，否则会污染别的测试。"""
+    saved = {k: v for k, v in os.environ.items() if k.lower().startswith("besh_")}
+
+    def _clear():
+        for key in [k for k in os.environ if k.lower().startswith("besh_")]:
+            os.environ.pop(key, None)
+
+    _clear()
+    try:
+        yield
+    finally:
+        _clear()
+        os.environ.update(saved)
 
 
 class FakeRemote:
@@ -235,10 +253,10 @@ def test_parse_keys():
 
 
 
-# ---------------- 入口程序即配置文件 ----------------
+# ---------------- 配置集中在 .env（入口程序里不写字面量） ----------------
 
-def test_make_cfg_entry_literals_win(tmp_path, monkeypatch):
-    """入口程序传的 host/port 优先于环境变量。"""
+def test_make_cfg_explicit_args_win(tmp_path, monkeypatch):
+    """显式传入的 host/port 优先于环境变量（给旧入口程序和测试用）。"""
     monkeypatch.setenv("besh_host", "10.0.0.1")
     monkeypatch.setenv("besh_port", "19090")
     cfg = B.make_cfg(tmp_path / "besh_beacon.py", host="127.0.0.1", port=18080)
@@ -247,64 +265,64 @@ def test_make_cfg_entry_literals_win(tmp_path, monkeypatch):
 
 
 def test_make_cfg_env_fallback(tmp_path, monkeypatch):
-    """入口程序没写值时用环境变量，再不行用默认值。"""
+    """没传参数时用 besh_host / besh_port，再不行用默认值。"""
     monkeypatch.delenv("besh_host", raising=False)
     monkeypatch.delenv("besh_port", raising=False)
     cfg = B.make_cfg(tmp_path / "besh_beacon.py")
     assert cfg["host"] == "0.0.0.0"
     assert cfg["port"] == DEFAULT_PORT
+    monkeypatch.setenv("besh_host", "10.0.0.1")
     monkeypatch.setenv("besh_port", "19090")
-    assert B.make_cfg(tmp_path / "besh_beacon.py")["port"] == 19090
+    cfg = B.make_cfg(tmp_path / "besh_beacon.py")
+    assert cfg["host"] == "10.0.0.1"
+    assert cfg["port"] == 19090
 
 
-def test_write_app_bakes_cfg(tmp_path, monkeypatch):
-    """生成的入口程序顶部带 CFG_HOST/CFG_PORT，改文件即改配置。"""
+def test_write_app_has_no_cfg_literals(tmp_path, monkeypatch):
+    """生成的入口程序里没有 CFG_HOST/CFG_PORT，配置只在 .env。"""
     from besh import serve as S
 
     monkeypatch.delenv("besh_host", raising=False)
     monkeypatch.delenv("besh_port", raising=False)
-    path, created = S.write_app(str(tmp_path), host="127.0.0.1", port=18080)
+    path, created = S.write_app(str(tmp_path))
     assert created is True
     text = pathlib.Path(path).read_text(encoding="utf-8")
-    assert 'CFG_HOST = "127.0.0.1"' in text
-    assert "CFG_PORT = 18080" in text
-    assert S.read_cfg(path) == ("127.0.0.1", 18080)
+    assert "CFG_HOST" not in text
+    assert "CFG_PORT" not in text
+    assert "beacon.make_cfg(__file__)" in text
+    assert S.read_legacy_cfg(path) is None
 
-    # 文件已存在时不再生成（保护用户手改的配置）
-    pathlib.Path(path).write_text(text.replace("CFG_PORT = 18080", "CFG_PORT = 18888"), encoding="utf-8")
-    _, created2 = S.write_app(str(tmp_path), host="127.0.0.1", port=17070)
+    # 文件已存在时不再生成（保护用户追加的函数）
+    pathlib.Path(path).write_text(text + "\n# 我自己的改动\n", encoding="utf-8")
+    _, created2 = S.write_app(str(tmp_path))
     assert created2 is False
-    assert "CFG_PORT = 18888" in pathlib.Path(path).read_text(encoding="utf-8")
+    assert "我自己的改动" in pathlib.Path(path).read_text(encoding="utf-8")
 
 
-def test_patch_cfg_updates_values(tmp_path, monkeypatch):
-    """serve --port 对已存在的入口程序原地更新配置。"""
-    from besh import serve as S
-
-    monkeypatch.delenv("besh_host", raising=False)
-    monkeypatch.delenv("besh_port", raising=False)
-    path, _ = S.write_app(str(tmp_path), host="0.0.0.0", port=12242)
-    S.patch_cfg(path, host="127.0.0.1", port=19090)
-    assert S.read_cfg(path) == ("127.0.0.1", 19090)
-    # 其余内容未被破坏
-    assert "beacon.bind(cfg, dbs)" in pathlib.Path(path).read_text(encoding="utf-8")
-
-
-# ---------------- .env：环境变量集中配置 ----------------
-
-def test_ensure_secret_writes_env(tmp_path, monkeypatch):
-    """首次运行生成 .env：只有 besh_secret，host/port/url 不出现在 .env 里。"""
+def test_ensure_env_appends_missing_key(tmp_path, monkeypatch):
+    """.env 已存在但缺 besh_secret 时追加，不覆盖用户写的内容。"""
     from besh import serve as S
 
     monkeypatch.delenv("besh_secret", raising=False)
-    value = S.ensure_secret(str(tmp_path))
-    assert value  # 返回的是密钥
-    text = (pathlib.Path(str(tmp_path)) / ".env").read_text(encoding="utf-8")
+    env = pathlib.Path(str(tmp_path)) / ".env"
+    env.write_text("# 用户自己的注释\nbesh_url=http://x:1?secret=y\n", encoding="utf-8")
+    value = S.ensure_env(str(tmp_path), host="0.0.0.0", port=12242)
+    assert value
+    text = env.read_text(encoding="utf-8")
+    assert "# 用户自己的注释" in text  # 原内容保留
+    assert "besh_url=http://x:1?secret=y" in text
     assert "besh_secret=" + value in text
-    assert "besh_host" not in text  # host 在 besh_beacon.py 里
-    assert "besh_port" not in text
-    assert "besh_url" not in text
-    assert not (pathlib.Path(str(tmp_path)) / ".besh_secret").exists()  # 不再生成 .besh_secret
+    assert "besh_host=0.0.0.0" in text
+    assert "besh_port=12242" in text
+
+
+def test_beacon_secret_only_when_given(monkeypatch):
+    """全局 --secret 不再把环境变量塞成默认值，否则 .env 会被它盖掉。"""
+    from besh.cli import build_parser
+
+    monkeypatch.setenv("besh_secret", "from-shell")
+    assert build_parser().parse_args(["beacon"]).secret is None
+    assert build_parser().parse_args(["beacon", "--secret", "typed"]).secret == "typed"
 
 
 def test_worker_accepts_url_positional():
@@ -318,30 +336,199 @@ def test_worker_accepts_url_positional():
     assert args2.beacon_url is None
 
 
-def test_ensure_secret_reuses_existing_env(tmp_path, monkeypatch):
-    """.env 已有 besh_secret 时直接复用，不重新生成。"""
+def test_ensure_env_writes_host_port_and_secret(tmp_path, monkeypatch):
+    """首次运行生成 .env：地址、端口、密钥、两项内存上限都在。"""
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_secret", raising=False)
+    monkeypatch.delenv("besh_max_cmds", raising=False)
+    monkeypatch.delenv("besh_total_pane_bytes", raising=False)
+    value = S.ensure_env(str(tmp_path), host="0.0.0.0", port=12242)
+    assert value  # 返回的是密钥
+    text = (pathlib.Path(str(tmp_path)) / ".env").read_text(encoding="utf-8")
+    assert "besh_host=0.0.0.0" in text
+    assert "besh_port=12242" in text
+    assert "besh_secret=" + value in text
+
+    # 算出来的两项上限也写进来了，值是正整数
+    env = dict(
+        line.split("=", 1) for line in text.splitlines() if "=" in line and not line.startswith("#")
+    )
+    assert int(env["besh_max_cmds"]) >= 500
+    assert int(env["besh_total_pane_bytes"]) >= 8 * 1024 * 1024
+    # 不写任何给遥控器 / 工人用的键
+    assert "besh_url" not in text
+
+
+def test_ensure_env_updates_values_in_place(tmp_path, monkeypatch):
+    """--host/--port 更新 .env 里已有的行，其它内容不破坏。"""
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_secret", raising=False)
+    S.ensure_env(str(tmp_path), host="0.0.0.0", port=12242)
+    S.ensure_env(str(tmp_path), host="127.0.0.1", port=19090)
+    text = (pathlib.Path(str(tmp_path)) / ".env").read_text(encoding="utf-8")
+    assert "besh_host=127.0.0.1" in text
+    assert "besh_port=19090" in text
+    assert text.count("besh_host=") == 1  # 原地替换，没有追加第二行
+    assert text.count("besh_port=") == 1
+    assert text.count("besh_max_cmds=") == 1
+    assert text.count("besh_total_pane_bytes=") == 1
+
+
+def test_ensure_env_keeps_hand_edited_limits(tmp_path, monkeypatch):
+    """手动改过的上限不会被下一次推导盖掉。"""
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_secret", raising=False)
+    S.ensure_env(str(tmp_path))
+    env = pathlib.Path(str(tmp_path)) / ".env"
+    lines = [
+        "besh_max_cmds=777" if line.startswith("besh_max_cmds=") else line
+        for line in env.read_text(encoding="utf-8").splitlines()
+    ]
+    env.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    S.ensure_env(str(tmp_path))
+    assert "besh_max_cmds=777" in env.read_text(encoding="utf-8")
+
+
+def test_ensure_env_drops_legacy_worker_lines(tmp_path, monkeypatch):
+    """旧 .env 里给遥控器/工人的示例注释被清掉，换成真实上限值。"""
     from besh import serve as S
 
     monkeypatch.delenv("besh_secret", raising=False)
     env = pathlib.Path(str(tmp_path)) / ".env"
-    env.write_text("besh_secret=my-own-secret\n", encoding="utf-8")
-    value = S.ensure_secret(str(tmp_path))
-    assert value == "my-own-secret"
-    assert env.read_text(encoding="utf-8").count("besh_secret=") == 1
-
-
-def test_ensure_secret_appends_missing_key(tmp_path, monkeypatch):
-    """.env 存在但没有 besh_secret 时追加而不是覆盖整个文件。"""
-    from besh import serve as S
-
-    monkeypatch.delenv("besh_secret", raising=False)
-    env = pathlib.Path(str(tmp_path)) / ".env"
-    env.write_text("# 用户自己的注释\nbesh_url=http://x:1?secret=y\n", encoding="utf-8")
-    value = S.ensure_secret(str(tmp_path))
-    assert value
+    env.write_text(
+        "# besh 信标环境变量\n"
+        "besh_host=0.0.0.0\n"
+        "besh_port=12242\n"
+        "besh_secret=keep-me\n"
+        "\n"
+        "# 内存上限可按需覆盖（不写就用默认值，全部键名见 README「信标的内存上限」）：\n"
+        "# besh_max_cmds=2000\n"
+        "# besh_total_pane_bytes=16777216\n"
+        "\n"
+        "# 遥控器 / 工人也可以在这个目录放 .env，用下面这行指定信标地址：\n"
+        "# besh_url=http://HOST:12242?secret=...\n",
+        encoding="utf-8",
+    )
+    value = S.ensure_env(str(tmp_path))
+    assert value == "keep-me"
     text = env.read_text(encoding="utf-8")
-    assert "# 用户自己的注释" in text  # 原内容保留
-    assert "besh_secret=" in text
+    assert "# besh_url" not in text
+    assert "# besh_max_cmds=2000" not in text
+    assert "# besh_total_pane_bytes=16777216" not in text
+    assert text.count("besh_max_cmds=") == 1
+    assert text.count("besh_total_pane_bytes=") == 1
+
+
+def test_ensure_env_respects_cli_secret(tmp_path, monkeypatch):
+    """命令行给的密钥写进 .env，并覆盖旧值。"""
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_secret", raising=False)
+    S.ensure_env(str(tmp_path), secret="old-secret")
+    value = S.ensure_env(str(tmp_path), secret="new-secret")
+    assert value == "new-secret"
+    text = (pathlib.Path(str(tmp_path)) / ".env").read_text(encoding="utf-8")
+    assert "besh_secret=new-secret" in text
+    assert "old-secret" not in text
+
+
+def test_legacy_app_cfg_is_migrated_to_env(tmp_path, monkeypatch):
+    """旧入口程序的 CFG_HOST/CFG_PORT 被搬进 .env，文件里不再保留。"""
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_host", raising=False)
+    monkeypatch.delenv("besh_port", raising=False)
+    monkeypatch.delenv("besh_secret", raising=False)
+    app = pathlib.Path(str(tmp_path)) / "besh_beacon.py"
+    app.write_text(
+        'import besh.beacon as beacon\n'
+        "\n"
+        "# ============ 配置（直接改这里，改完重启生效） ============\n"
+        'CFG_HOST = "127.0.0.1"   # 监听地址\n'
+        "CFG_PORT = 18080     # 监听端口\n"
+        "# =========================================================\n"
+        "\n"
+        "cfg = beacon.make_cfg(__file__, host=CFG_HOST, port=CFG_PORT)\n",
+        encoding="utf-8",
+    )
+    assert S.read_legacy_cfg(str(app)) == ("127.0.0.1", 18080)
+
+    S.serve(base_dir=str(tmp_path), no_run=True)
+
+    text = app.read_text(encoding="utf-8")
+    assert "CFG_HOST" not in text
+    assert "CFG_PORT" not in text
+    assert "beacon.make_cfg(__file__)" in text
+    env = (pathlib.Path(str(tmp_path)) / ".env").read_text(encoding="utf-8")
+    assert "besh_host=127.0.0.1" in env
+    assert "besh_port=18080" in env
+    # 旧文件留了备份
+    backups = list(pathlib.Path(str(tmp_path)).glob("besh_beacon_bk-*.py"))
+    assert len(backups) == 1
+
+
+def test_serve_cli_port_lands_in_env(tmp_path, monkeypatch):
+    """besh beacon --port 19090 把端口写进 .env，入口程序保持干净。"""
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_host", raising=False)
+    monkeypatch.delenv("besh_port", raising=False)
+    monkeypatch.delenv("besh_secret", raising=False)
+    S.serve(base_dir=str(tmp_path), port=19090, no_run=True)
+    env = (pathlib.Path(str(tmp_path)) / ".env").read_text(encoding="utf-8")
+    assert "besh_port=19090" in env
+    assert "CFG_PORT" not in (pathlib.Path(str(tmp_path)) / "besh_beacon.py").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_serve_passes_resolved_host_port_to_child(tmp_path, monkeypatch):
+    """环境里留着旧端口时，子进程拿到的必须是本次算好的值。
+
+    回归：load_env 不覆盖已存在的环境变量，父进程继承的 besh_port 会盖掉
+    刚写进 .env 的新端口，导致改了端口却仍监听旧端口。
+    """
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_secret", raising=False)
+    monkeypatch.setenv("besh_host", "10.0.0.1")
+    monkeypatch.setenv("besh_port", "12242")
+    seen = {}
+    monkeypatch.setattr(
+        S.subprocess, "call", lambda cmd, cwd=None, env=None: seen.update(env or {}) or 0
+    )
+    assert S.serve(base_dir=str(tmp_path), port=19090) == 0
+    assert seen["besh_port"] == "19090"
+    assert seen["besh_host"] == "10.0.0.1"
+    assert seen["besh_secret"]
+
+
+def test_env_file_wins_over_ambient_env(tmp_path, monkeypatch):
+    """.env 里写了值就以文件为准，shell 里残留的旧值不生效。"""
+    from besh import serve as S
+
+    monkeypatch.delenv("besh_secret", raising=False)
+    S.ensure_env(str(tmp_path), host="127.0.0.1", port=18080, secret="from-file")
+    monkeypatch.setenv("besh_host", "10.0.0.1")
+    monkeypatch.setenv("besh_port", "19090")
+    monkeypatch.setenv("besh_secret", "from-shell")
+
+    cfg = B.make_cfg(tmp_path / "besh_beacon.py")
+    assert cfg["host"] == "127.0.0.1"
+    assert cfg["port"] == 18080
+    assert cfg["secret"] == "from-file"
+
+    seen = {}
+    monkeypatch.setattr(
+        S.subprocess, "call", lambda cmd, cwd=None, env=None: seen.update(env or {}) or 0
+    )
+    S.serve(base_dir=str(tmp_path))
+    assert seen["besh_port"] == "18080"
+    assert seen["besh_secret"] == "from-file"
 
 
 @pytest.mark.asyncio
